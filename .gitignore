@@ -1,0 +1,27 @@
+# CMake / Ninja / Visual Studio build outputs
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+DartConfiguration.tcl
+Testing/
+.vs/
+.vscode/
+
+# Compiled binaries and debug symbols
+*.addon64
+*.dll
+*.exe
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.idb
+
+# Runtime logs, dumps, and ReShade user config
+*.dmp
+*.log
+ReShade.ini
