@@ -1,8 +1,8 @@
 # RTX 3070 VRAM Shield (8 GB DX12 ReShade Add-on)
 
-Add-on nativo en **C++20 / CMake** para **DirectX 12 (Windows x64)** compilado como `.addon64` mediante el SDK header-only de **ReShade Add-on API (`v6.8.0`)**. Diseñado para **NVIDIA RTX 3070 (8 GB GDDR6, `sm_86`)** a 1440p en juegos single-player, conviviendo sin conflictos junto a `dlssg_for_sm86` (`version.dll`).
+Add-on nativo en **C++20 / CMake** para **DirectX 12 (Windows x64)** compilado como `.addon64` mediante el SDK header-only de **ReShade Add-on API (`v6.8.0`)**. Diseñado para **NVIDIA RTX 3070 (8 GB GDDR6, `sm_86`)** a 1440p en juegos single-player, conviviendo sin conflictos junto a `dlssg_for_sm86` (`version.dll`) y `dxr-booster-sm86`.
 
-## Arquitectura Modular (3 Fases)
+## Arquitectura Modular (4 Fases)
 
 1. **Fase 1 — Telemetría VRAM en tiempo real (`IDXGIAdapter3::QueryVideoMemoryInfo`)**
    - Monitoriza `LocalUsage`, `LocalBudget`, `NonLocal` (RAM compartida) y estima el derrame por PCIe junto a `frametime` medio y `p99`.
@@ -13,6 +13,9 @@ Add-on nativo en **C++20 / CMake** para **DirectX 12 (Windows x64)** compilado c
    - Deja **100 % intactas** las texturas de color (`*_SRGB`, `*_TYPELESS`) y UI/HUD.
    - Recorta mips superiores según techo global (`target_max_dim = PbrMinTrimDimension >> 1`, `mip_shift` dinámico) en `BC5`, `BC4`, y opcionalmente `BC7_UNORM`/`BC1_UNORM` y `BC3_UNORM` (DXT5nm, `>= 10` mips).
    - Remapeo nativo de `CopyTextureRegion`, `DiscardResource`, `ResourceBarrier`, Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`) y `SRV`, más diagnóstico **Top 8 >= 1024 px** ordenado por MB estimados y listener pasivo opcional de `ID3D12InfoQueue1`.
+4. **Fase 4 — DX12 Tight Alignment (Experimental, OFF por defecto)**
+   - Detecta automáticamente el soporte del driver/GPU mediante `CheckFeatureSupport(D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT)` (`Tier 1`).
+   - Inyecta `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` de forma selectiva en recursos `Committed` pequeños sin RTV/DSV/UAV/RT (buffers `<= 64 KB` y texturas 2D no-MSAA `<= 256 px`), con fallback transparente automático si la llamada falla y contadores de ahorro en ImGui.
 
 ## Requisitos
 
