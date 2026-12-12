@@ -6,6 +6,22 @@
 
 namespace vram_shield {
 
+// Agility SDK Tight Alignment compat constants (SDK 10.0.26100.0 defines the alignment macros but not the enum values yet)
+inline constexpr D3D12_FEATURE kD3D12FeatureTightAlignment = static_cast<D3D12_FEATURE>(54);
+inline constexpr D3D12_RESOURCE_FLAGS kD3D12ResourceFlagUseTightAlignment = static_cast<D3D12_RESOURCE_FLAGS>(0x400);
+
+enum class TightAlignmentTier : uint32_t {
+    NotSupported = 0,
+    Tier1 = 1,
+};
+
+struct TightAlignmentStats {
+    TightAlignmentTier supported_tier = TightAlignmentTier::NotSupported;
+    uint64_t tight_aligned_count = 0;
+    uint64_t tight_aligned_fallbacks = 0;
+    uint64_t estimated_padding_bytes_saved = 0;
+};
+
 using PFN_NativeCopyTextureRegion = void (STDMETHODCALLTYPE*)(
     ID3D12GraphicsCommandList* This,
     const D3D12_TEXTURE_COPY_LOCATION* pDst,
@@ -88,6 +104,10 @@ struct NativeD3D12HookCallbacks {
         const D3D12_BARRIER_GROUP* in_groups,
         std::vector<D3D12_BARRIER_GROUP>& out_groups,
         std::vector<D3D12_TEXTURE_BARRIER>& out_tex_barriers) = nullptr;
+
+    // Phase 4: Optional DX12 Tight Alignment (active only when TightAlignmentEnabled && Tier1)
+    bool (*is_tight_alignment_active)(void* user_data) = nullptr;
+    void (*on_tight_alignment_result)(void* user_data, bool succeeded, uint64_t estimated_bytes_saved) = nullptr;
 };
 
 struct NativeHookStats {
@@ -115,6 +135,9 @@ bool install_native_device_vtable_hooks(ID3D12Device* native_device);
 // Installs CopyTextureRegion, ResourceBarrier (and ID3D12GraphicsCommandList7::Barrier if available)
 // on native command list vtable(s). Idempotent across DIRECT, COMPUTE, COPY command lists.
 bool install_native_cmdlist_vtable_hooks(ID3D12GraphicsCommandList* native_cmd_list);
+
+// Queries ID3D12Device::CheckFeatureSupport(D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT) safely.
+TightAlignmentTier query_tight_alignment_support(ID3D12Device* native_device) noexcept;
 
 // Restores every patched vtable slot cleanly via VirtualProtect.
 void uninstall_all_native_vtable_hooks();

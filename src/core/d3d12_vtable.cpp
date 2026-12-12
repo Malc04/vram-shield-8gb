@@ -18,6 +18,7 @@
 
 #include "core/d3d12_vtable.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -205,7 +206,62 @@ const NativeD3D12HookCallbacks* find_active_trimmed_callbacks() noexcept {
 }
 
 // -----------------------------------------------------------------------------
-// Hook Implementations: ID3D12Device* Committed, Heap & Placed Tracking (Phase 2)
+// Phase 4: DX12 Tight Alignment Eligibility & Fallback Helpers
+// -----------------------------------------------------------------------------
+
+template <typename TD3D12Desc>
+bool is_tight_alignment_eligible_desc(
+    const TD3D12Desc& d,
+    bool is_rt_as_state,
+    uint64_t& out_est_saved) noexcept
+{
+    out_est_saved = 0;
+    if (d.Alignment != 0 || is_rt_as_state) {
+        return false;
+    }
+
+    constexpr D3D12_RESOURCE_FLAGS kForbiddenFlags = static_cast<D3D12_RESOURCE_FLAGS>(
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
+        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER |
+        D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE |
+        kD3D12ResourceFlagUseTightAlignment);
+
+    if ((d.Flags & kForbiddenFlags) != 0) {
+        return false;
+    }
+
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        d.Width > 0 &&
+        d.Width <= 65536 &&
+        d.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
+    {
+        const uint64_t aligned_4k = (static_cast<uint64_t>(d.Width) + 4095ull) & ~4095ull;
+        out_est_saved = (aligned_4k < 65536ull) ? (65536ull - aligned_4k) : 0ull;
+        return true;
+    }
+
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        d.SampleDesc.Count == 1 &&
+        d.Width > 0 && d.Width <= 256 &&
+        d.Height > 0 && d.Height <= 256 &&
+        d.MipLevels >= 1 &&
+        d.DepthOrArraySize == 1 &&
+        d.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN)
+    {
+        const uint64_t raw_bytes = static_cast<uint64_t>(d.Width) * static_cast<uint64_t>(d.Height) * 4ull;
+        const uint64_t aligned_4k = std::min<uint64_t>(65536ull, (raw_bytes + 4095ull) & ~4095ull);
+        out_est_saved = (aligned_4k < 65536ull) ? (65536ull - aligned_4k) : 0ull;
+        return true;
+    }
+
+    return false;
+}
+
+// -----------------------------------------------------------------------------
+// Hook Implementations: ID3D12Device* Committed, Heap & Placed Tracking (Phase 2 & 4)
 // -----------------------------------------------------------------------------
 
 HRESULT STDMETHODCALLTYPE Hook_CreateCommittedResource(
@@ -219,14 +275,41 @@ HRESULT STDMETHODCALLTYPE Hook_CreateCommittedResource(
     void** ppvResource)
 {
     const auto* entry = find_dev_entry_lockfree(This);
-    const HRESULT hr = entry->orig_create_committed(
-        This, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource);
-    if (SUCCEEDED(hr) && ppvResource != nullptr && *ppvResource != nullptr && pHeapProperties != nullptr && is_resource_iid(riidResource)) {
-        if (const auto* cb = find_callbacks_for_device(This)) {
-            if (cb->on_committed_resource_created) {
-                cb->on_committed_resource_created(
-                    cb->user_data, This, pHeapProperties, HeapFlags, static_cast<ID3D12Resource*>(*ppvResource));
+    const auto* cb = find_callbacks_for_device(This);
+
+    HRESULT hr = E_FAIL;
+    uint64_t est_saved = 0;
+    const bool is_rt_as = (InitialResourceState == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    if (cb != nullptr &&
+        cb->is_tight_alignment_active &&
+        cb->is_tight_alignment_active(cb->user_data) &&
+        pDesc != nullptr &&
+        is_tight_alignment_eligible_desc(*pDesc, is_rt_as, est_saved))
+    {
+        D3D12_RESOURCE_DESC tight_desc = *pDesc;
+        tight_desc.Flags |= kD3D12ResourceFlagUseTightAlignment;
+        hr = entry->orig_create_committed(
+            This, pHeapProperties, HeapFlags, &tight_desc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource);
+        if (SUCCEEDED(hr)) {
+            if (cb->on_tight_alignment_result) {
+                cb->on_tight_alignment_result(cb->user_data, true, est_saved);
             }
+        } else {
+            if (cb->on_tight_alignment_result) {
+                cb->on_tight_alignment_result(cb->user_data, false, 0);
+            }
+            hr = entry->orig_create_committed(
+                This, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource);
+        }
+    } else {
+        hr = entry->orig_create_committed(
+            This, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource);
+    }
+
+    if (SUCCEEDED(hr) && ppvResource != nullptr && *ppvResource != nullptr && pHeapProperties != nullptr && is_resource_iid(riidResource)) {
+        if (cb != nullptr && cb->on_committed_resource_created) {
+            cb->on_committed_resource_created(
+                cb->user_data, This, pHeapProperties, HeapFlags, static_cast<ID3D12Resource*>(*ppvResource));
         }
     }
     return hr;
@@ -244,14 +327,41 @@ HRESULT STDMETHODCALLTYPE Hook_CreateCommittedResource1(
     void** ppvResource)
 {
     const auto* entry = find_dev_entry_lockfree(This);
-    const HRESULT hr = entry->orig_create_committed1(
-        This, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
-    if (SUCCEEDED(hr) && ppvResource != nullptr && *ppvResource != nullptr && pHeapProperties != nullptr && is_resource_iid(riidResource)) {
-        if (const auto* cb = find_callbacks_for_device(This)) {
-            if (cb->on_committed_resource_created) {
-                cb->on_committed_resource_created(
-                    cb->user_data, reinterpret_cast<ID3D12Device*>(This), pHeapProperties, HeapFlags, static_cast<ID3D12Resource*>(*ppvResource));
+    const auto* cb = find_callbacks_for_device(This);
+
+    HRESULT hr = E_FAIL;
+    uint64_t est_saved = 0;
+    const bool is_rt_as = (InitialResourceState == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    if (cb != nullptr &&
+        cb->is_tight_alignment_active &&
+        cb->is_tight_alignment_active(cb->user_data) &&
+        pDesc != nullptr &&
+        is_tight_alignment_eligible_desc(*pDesc, is_rt_as, est_saved))
+    {
+        D3D12_RESOURCE_DESC tight_desc = *pDesc;
+        tight_desc.Flags |= kD3D12ResourceFlagUseTightAlignment;
+        hr = entry->orig_create_committed1(
+            This, pHeapProperties, HeapFlags, &tight_desc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
+        if (SUCCEEDED(hr)) {
+            if (cb->on_tight_alignment_result) {
+                cb->on_tight_alignment_result(cb->user_data, true, est_saved);
             }
+        } else {
+            if (cb->on_tight_alignment_result) {
+                cb->on_tight_alignment_result(cb->user_data, false, 0);
+            }
+            hr = entry->orig_create_committed1(
+                This, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
+        }
+    } else {
+        hr = entry->orig_create_committed1(
+            This, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
+    }
+
+    if (SUCCEEDED(hr) && ppvResource != nullptr && *ppvResource != nullptr && pHeapProperties != nullptr && is_resource_iid(riidResource)) {
+        if (cb != nullptr && cb->on_committed_resource_created) {
+            cb->on_committed_resource_created(
+                cb->user_data, reinterpret_cast<ID3D12Device*>(This), pHeapProperties, HeapFlags, static_cast<ID3D12Resource*>(*ppvResource));
         }
     }
     return hr;
@@ -269,14 +379,41 @@ HRESULT STDMETHODCALLTYPE Hook_CreateCommittedResource2(
     void** ppvResource)
 {
     const auto* entry = find_dev_entry_lockfree(This);
-    const HRESULT hr = entry->orig_create_committed2(
-        This, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
-    if (SUCCEEDED(hr) && ppvResource != nullptr && *ppvResource != nullptr && pHeapProperties != nullptr && is_resource_iid(riidResource)) {
-        if (const auto* cb = find_callbacks_for_device(This)) {
-            if (cb->on_committed_resource_created) {
-                cb->on_committed_resource_created(
-                    cb->user_data, reinterpret_cast<ID3D12Device*>(This), pHeapProperties, HeapFlags, static_cast<ID3D12Resource*>(*ppvResource));
+    const auto* cb = find_callbacks_for_device(This);
+
+    HRESULT hr = E_FAIL;
+    uint64_t est_saved = 0;
+    const bool is_rt_as = (InitialResourceState == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    if (cb != nullptr &&
+        cb->is_tight_alignment_active &&
+        cb->is_tight_alignment_active(cb->user_data) &&
+        pDesc != nullptr &&
+        is_tight_alignment_eligible_desc(*pDesc, is_rt_as, est_saved))
+    {
+        D3D12_RESOURCE_DESC1 tight_desc = *pDesc;
+        tight_desc.Flags |= kD3D12ResourceFlagUseTightAlignment;
+        hr = entry->orig_create_committed2(
+            This, pHeapProperties, HeapFlags, &tight_desc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
+        if (SUCCEEDED(hr)) {
+            if (cb->on_tight_alignment_result) {
+                cb->on_tight_alignment_result(cb->user_data, true, est_saved);
             }
+        } else {
+            if (cb->on_tight_alignment_result) {
+                cb->on_tight_alignment_result(cb->user_data, false, 0);
+            }
+            hr = entry->orig_create_committed2(
+                This, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
+        }
+    } else {
+        hr = entry->orig_create_committed2(
+            This, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
+    }
+
+    if (SUCCEEDED(hr) && ppvResource != nullptr && *ppvResource != nullptr && pHeapProperties != nullptr && is_resource_iid(riidResource)) {
+        if (cb != nullptr && cb->on_committed_resource_created) {
+            cb->on_committed_resource_created(
+                cb->user_data, reinterpret_cast<ID3D12Device*>(This), pHeapProperties, HeapFlags, static_cast<ID3D12Resource*>(*ppvResource));
         }
     }
     return hr;
@@ -296,15 +433,43 @@ HRESULT STDMETHODCALLTYPE Hook_CreateCommittedResource3(
     void** ppvResource)
 {
     const auto* entry = find_dev_entry_lockfree(This);
-    const HRESULT hr = entry->orig_create_committed3(
-        This, pHeapProperties, HeapFlags, pDesc, InitialLayout, pOptimizedClearValue,
-        pProtectedSession, NumCastableFormats, pCastableFormats, riidResource, ppvResource);
-    if (SUCCEEDED(hr) && ppvResource != nullptr && *ppvResource != nullptr && pHeapProperties != nullptr && is_resource_iid(riidResource)) {
-        if (const auto* cb = find_callbacks_for_device(This)) {
-            if (cb->on_committed_resource_created) {
-                cb->on_committed_resource_created(
-                    cb->user_data, reinterpret_cast<ID3D12Device*>(This), pHeapProperties, HeapFlags, static_cast<ID3D12Resource*>(*ppvResource));
+    const auto* cb = find_callbacks_for_device(This);
+
+    HRESULT hr = E_FAIL;
+    uint64_t est_saved = 0;
+    if (cb != nullptr &&
+        cb->is_tight_alignment_active &&
+        cb->is_tight_alignment_active(cb->user_data) &&
+        pDesc != nullptr &&
+        is_tight_alignment_eligible_desc(*pDesc, false, est_saved))
+    {
+        D3D12_RESOURCE_DESC1 tight_desc = *pDesc;
+        tight_desc.Flags |= kD3D12ResourceFlagUseTightAlignment;
+        hr = entry->orig_create_committed3(
+            This, pHeapProperties, HeapFlags, &tight_desc, InitialLayout, pOptimizedClearValue,
+            pProtectedSession, NumCastableFormats, pCastableFormats, riidResource, ppvResource);
+        if (SUCCEEDED(hr)) {
+            if (cb->on_tight_alignment_result) {
+                cb->on_tight_alignment_result(cb->user_data, true, est_saved);
             }
+        } else {
+            if (cb->on_tight_alignment_result) {
+                cb->on_tight_alignment_result(cb->user_data, false, 0);
+            }
+            hr = entry->orig_create_committed3(
+                This, pHeapProperties, HeapFlags, pDesc, InitialLayout, pOptimizedClearValue,
+                pProtectedSession, NumCastableFormats, pCastableFormats, riidResource, ppvResource);
+        }
+    } else {
+        hr = entry->orig_create_committed3(
+            This, pHeapProperties, HeapFlags, pDesc, InitialLayout, pOptimizedClearValue,
+            pProtectedSession, NumCastableFormats, pCastableFormats, riidResource, ppvResource);
+    }
+
+    if (SUCCEEDED(hr) && ppvResource != nullptr && *ppvResource != nullptr && pHeapProperties != nullptr && is_resource_iid(riidResource)) {
+        if (cb != nullptr && cb->on_committed_resource_created) {
+            cb->on_committed_resource_created(
+                cb->user_data, reinterpret_cast<ID3D12Device*>(This), pHeapProperties, HeapFlags, static_cast<ID3D12Resource*>(*ppvResource));
         }
     }
     return hr;
@@ -715,6 +880,24 @@ void publish_cmd_entry_if_new_locked(CmdListVTableEntry* entry) {
 }
 
 } // namespace
+
+TightAlignmentTier query_tight_alignment_support(ID3D12Device* native_device) noexcept {
+    if (native_device == nullptr) {
+        return TightAlignmentTier::NotSupported;
+    }
+    struct FeatureDataTightAlignmentCompat {
+        UINT SupportTier = 0;
+    } data{};
+    const HRESULT hr = native_device->lpVtbl->CheckFeatureSupport(
+        native_device,
+        kD3D12FeatureTightAlignment,
+        &data,
+        sizeof(data));
+    if (SUCCEEDED(hr) && data.SupportTier >= 1u) {
+        return TightAlignmentTier::Tier1;
+    }
+    return TightAlignmentTier::NotSupported;
+}
 
 void register_native_d3d12_context(ID3D12Device* native_device, const NativeD3D12HookCallbacks& callbacks) {
     if (native_device == nullptr) {

@@ -144,6 +144,29 @@ bool cb_on_native_discard_resource(
            ctx->pbr.on_native_discard_resource(cmd_list, resource, region, orig_fn);
 }
 
+bool cb_is_tight_alignment_active(void* user_data) {
+    auto* ctx = static_cast<DeviceContext*>(user_data);
+    return ctx != nullptr &&
+           ctx->tight_alignment_tier >= TightAlignmentTier::Tier1 &&
+           ctx->config != nullptr &&
+           ctx->config->tight_alignment_enabled.load(std::memory_order_relaxed);
+}
+
+void cb_on_tight_alignment_result(void* user_data, bool succeeded, uint64_t estimated_bytes_saved) {
+    auto* ctx = static_cast<DeviceContext*>(user_data);
+    if (ctx == nullptr) {
+        return;
+    }
+    if (succeeded) {
+        ctx->tight_aligned_count.fetch_add(1u, std::memory_order_relaxed);
+        if (estimated_bytes_saved > 0u) {
+            ctx->tight_aligned_bytes_saved.fetch_add(estimated_bytes_saved, std::memory_order_relaxed);
+        }
+    } else {
+        ctx->tight_aligned_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
 bool cb_rewrite_legacy_barriers(
     void* user_data,
     UINT num_barriers,
@@ -183,6 +206,16 @@ bool DeviceContext::initialize(ID3D12Device* dev, ModConfig* cfg) {
     pbr.initialize(cfg, &residency);
     pbr.set_log_callback(&cb_pbr_log_warning);
 
+    tight_aligned_count.store(0u, std::memory_order_relaxed);
+    tight_aligned_fallbacks.store(0u, std::memory_order_relaxed);
+    tight_aligned_bytes_saved.store(0u, std::memory_order_relaxed);
+    tight_alignment_tier = query_tight_alignment_support(dev);
+    reshade::log::message(
+        reshade::log::level::info,
+        (tight_alignment_tier >= TightAlignmentTier::Tier1)
+            ? "[VRAM Shield][Phase 4] DX12 Tight Alignment: Tier 1 soportado por GPU/driver."
+            : "[VRAM Shield][Phase 4] DX12 Tight Alignment: No soportado por driver/OS actual (checkbox deshabilitado).");
+
     NativeD3D12HookCallbacks cb{};
     cb.user_data = this;
     cb.on_committed_resource_created = &cb_on_committed_resource_created;
@@ -195,6 +228,8 @@ bool DeviceContext::initialize(ID3D12Device* dev, ModConfig* cfg) {
     cb.has_active_trimmed_textures = &cb_has_active_trimmed_textures;
     cb.on_native_copy_texture_region = &cb_on_native_copy_texture_region;
     cb.on_native_discard_resource = &cb_on_native_discard_resource;
+    cb.is_tight_alignment_active = &cb_is_tight_alignment_active;
+    cb.on_tight_alignment_result = &cb_on_tight_alignment_result;
     cb.rewrite_legacy_barriers = &cb_rewrite_legacy_barriers;
     cb.rewrite_enhanced_barriers = &cb_rewrite_enhanced_barriers;
     register_native_d3d12_context(dev, cb);
@@ -239,6 +274,7 @@ void DeviceContext::shutdown() {
     telemetry.shutdown();
     native_device = nullptr;
     config = nullptr;
+    tight_alignment_tier = TightAlignmentTier::NotSupported;
     device_hooks_installed.store(false, std::memory_order_relaxed);
 }
 

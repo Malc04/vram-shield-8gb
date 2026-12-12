@@ -47,6 +47,9 @@ struct ModConfig {
     std::atomic<int64_t> create_resource_grace_until_qpc{0};
     std::atomic<bool> alloc_info_ever_trimmed_this_session{false};
 
+    // Phase 4: DX12 Tight Alignment (Experimental, OFF by default)
+    std::atomic<bool> tight_alignment_enabled{false};
+
     [[nodiscard]] PbrConfigSnapshot snapshot_pbr() const noexcept {
         PbrConfigSnapshot s{};
         s.enabled = pbr_trim_enabled.load(std::memory_order_relaxed);

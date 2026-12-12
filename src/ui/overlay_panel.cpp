@@ -343,6 +343,33 @@ void draw_settings_overlay(reshade::api::effect_runtime* runtime, ModConfig& cfg
         }
     }
 
+    if (ImGui::CollapsingHeader("Fase 4: Tight Alignment (0%% perdida visual)")) {
+        const TightAlignmentStats ta = ctx->get_tight_alignment_stats();
+        const bool tier1 = (ta.supported_tier >= TightAlignmentTier::Tier1);
+
+        ImGui::Text("Soporte GPU/Driver: %s",
+            tier1 ? "Tier 1 (Soportado)" : "No soportado por driver/OS actual");
+
+        bool ta_on = cfg.tight_alignment_enabled.load(std::memory_order_relaxed);
+        ImGui::BeginDisabled(!tier1);
+        if (ImGui::Checkbox("Activar Tight Alignment (Experimental: buffers <= 64 KB y texturas <= 256 px)", &ta_on)) {
+            cfg.tight_alignment_enabled.store(ta_on, std::memory_order_relaxed);
+            config_dirty = true;
+        }
+        ImGui::EndDisabled();
+        if (!tier1) {
+            ImGui::TextDisabled("Aviso: requiere Windows 11 24H2+ / Agility SDK y driver NVIDIA compatible con Tight Alignment Tier 1.");
+        }
+        ImGui::SetItemTooltip(
+            "Inyecta D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT en recursos Committed pequenos (sin RTV/DSV/UAV/RT).\n"
+            "Reduce el padding de 64 KB a 4 KB con fallback automatico transparente si falla.");
+
+        ImGui::Text("Compactados: %llu | Fallbacks: %llu | Ahorro padding est.: %.2f MB",
+            static_cast<unsigned long long>(ta.tight_aligned_count),
+            static_cast<unsigned long long>(ta.tight_aligned_fallbacks),
+            static_cast<double>(ta.estimated_padding_bytes_saved) * kBytesToMB);
+    }
+
     if (config_dirty) {
         save_config_to_reshade(cfg);
     }

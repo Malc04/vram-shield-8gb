@@ -37,7 +37,27 @@ struct SmokeHarness {
     VramTelemetry telemetry;
     ResidencyManager residency;
     PbrInterceptor pbr;
+    TightAlignmentTier tight_tier = TightAlignmentTier::NotSupported;
+    uint64_t tight_ok = 0;
+    uint64_t tight_fb = 0;
+    uint64_t tight_saved = 0;
 };
+
+static bool cb_tight_active(void* ud) {
+    auto* h = static_cast<SmokeHarness*>(ud);
+    return h->tight_tier >= TightAlignmentTier::Tier1 &&
+           h->config.tight_alignment_enabled.load(std::memory_order_relaxed);
+}
+
+static void cb_tight_result(void* ud, bool ok, uint64_t saved) {
+    auto* h = static_cast<SmokeHarness*>(ud);
+    if (ok) {
+        ++h->tight_ok;
+        h->tight_saved += saved;
+    } else {
+        ++h->tight_fb;
+    }
+}
 
 static void cb_committed_created(
     void* ud,
@@ -167,6 +187,8 @@ int main() {
     cbs.on_native_copy_texture_region = &cb_native_copy_tex_region;
     cbs.rewrite_legacy_barriers = &cb_rewrite_legacy_barriers;
     cbs.rewrite_enhanced_barriers = &cb_rewrite_enhanced_barriers;
+    cbs.is_tight_alignment_active = &cb_tight_active;
+    cbs.on_tight_alignment_result = &cb_tight_result;
     register_native_d3d12_context(device.Get(), cbs);
 
     CHECK(install_native_device_vtable_hooks(device.Get()), "install_native_device_vtable_hooks");
@@ -804,6 +826,49 @@ int main() {
             h.pbr.on_destroy_resource(dst_2k.Get());
             h.pbr.set_log_callback(nullptr);
             std::printf("[Regression C] Re-entrancy bypass, Case A/B bounds & AllocInfo MipLevels==0: OK\n");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Phase 4: DX12 Tight Alignment (Tier 1 detection + 4 KB buffer probe)
+    // -------------------------------------------------------------------------
+    {
+        h.tight_tier = query_tight_alignment_support(device.Get());
+        if (h.tight_tier >= TightAlignmentTier::Tier1) {
+            D3D12_RESOURCE_DESC buf_no_tight{};
+            buf_no_tight.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            buf_no_tight.Width = 4096;
+            buf_no_tight.Height = 1;
+            buf_no_tight.DepthOrArraySize = 1;
+            buf_no_tight.MipLevels = 1;
+            buf_no_tight.Format = DXGI_FORMAT_UNKNOWN;
+            buf_no_tight.SampleDesc.Count = 1;
+            buf_no_tight.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            D3D12_RESOURCE_DESC buf_tight = buf_no_tight;
+            buf_tight.Flags = kD3D12ResourceFlagUseTightAlignment;
+
+            const D3D12_RESOURCE_ALLOCATION_INFO info_std = device->GetResourceAllocationInfo(0, 1, &buf_no_tight);
+            const D3D12_RESOURCE_ALLOCATION_INFO info_ta = device->GetResourceAllocationInfo(0, 1, &buf_tight);
+
+            h.config.tight_alignment_enabled.store(true);
+            D3D12_HEAP_PROPERTIES def_hp{};
+            def_hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            ComPtr<ID3D12Resource> tight_buf;
+            CHECK_HR(device->CreateCommittedResource(
+                &def_hp, D3D12_HEAP_FLAG_NONE, &buf_no_tight, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&tight_buf)),
+                "CreateCommittedResource 4 KB buffer with TightAlignment hook");
+            CHECK_HR(device->GetDeviceRemovedReason(), "Device must remain S_OK after TightAlignment Committed buffer");
+
+            std::printf("[Phase 4 TightAlignment] Tier 1 SUPPORTED | 4KB AllocInfo std=(%llu B, align %llu) vs tight=(%llu B, align %llu) | hook ok=%llu fb=%llu\n",
+                static_cast<unsigned long long>(info_std.SizeInBytes),
+                static_cast<unsigned long long>(info_std.Alignment),
+                static_cast<unsigned long long>(info_ta.SizeInBytes),
+                static_cast<unsigned long long>(info_ta.Alignment),
+                static_cast<unsigned long long>(h.tight_ok),
+                static_cast<unsigned long long>(h.tight_fb));
+        } else {
+            std::printf("[Phase 4 TightAlignment] Tier 1 NOT SUPPORTED on current driver/OS (clean fallback, toggle disabled).\n");
         }
     }
 

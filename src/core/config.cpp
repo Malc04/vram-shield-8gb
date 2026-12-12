@@ -64,6 +64,8 @@ void load_config_from_reshade(ModConfig& cfg) {
     load_bool("TrimArraysAndCubemaps", cfg.trim_arrays_and_cubemaps);
     load_bool("PbrAllocInfoHookEnabled", cfg.pbr_alloc_info_hook_enabled);
     load_u32("PbrMinTrimDimension", cfg.pbr_min_trim_dimension, 1024u, 8192u);
+
+    load_bool("TightAlignmentEnabled", cfg.tight_alignment_enabled);
 }
 
 void save_config_to_reshade(const ModConfig& cfg) {
@@ -85,6 +87,8 @@ void save_config_to_reshade(const ModConfig& cfg) {
     save_bool("TrimArraysAndCubemaps", cfg.trim_arrays_and_cubemaps);
     save_bool("PbrAllocInfoHookEnabled", cfg.pbr_alloc_info_hook_enabled);
     save_u32("PbrMinTrimDimension", cfg.pbr_min_trim_dimension);
+
+    save_bool("TightAlignmentEnabled", cfg.tight_alignment_enabled);
 }
 
 } // namespace vram_shield
